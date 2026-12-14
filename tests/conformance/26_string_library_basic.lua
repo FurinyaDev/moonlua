@@ -1,0 +1,5 @@
+print(string.len("moonlua"))
+print(string.upper("MoonLua"), string.lower("MoonLua"))
+print(string.reverse("abcdef"))
+print(string.rep("ab", 3))
+print(string.rep("ab", 3, "-"))

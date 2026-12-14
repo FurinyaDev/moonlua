@@ -1,0 +1,5 @@
+print(type(nil), type(true), type(1), type(1.5), type("a"), type({}), type(print))
+local v = assert(123, "ok")
+print(v)
+local ok = pcall(function() assert(false, "bad") end)
+print(ok)
