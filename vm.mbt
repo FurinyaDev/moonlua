@@ -1,0 +1,919 @@
+///| Sandboxed, deterministic Lua 5.3 execution engine with Host FFI & core stdlib.
+
+priv enum ControlFlow {
+  Normal
+  Break
+  Return(LuaValue)
+}
+
+///| Embeddable Lua 5.3 VM with deterministic step budget, call-depth limit, and Host FFI.
+pub struct Vm {
+  priv globals : EnvFrame
+  priv output : Array[String]
+  mut steps : Int
+  max_steps : Int
+  mut call_depth : Int
+  max_call_depth : Int
+}
+
+///| Create a sandboxed Lua 5.3 VM with built-in safe standard library.
+pub fn Vm::new(max_steps? : Int = 50000, max_call_depth? : Int = 128) -> Vm {
+  let vm : Vm = {
+    globals: EnvFrame::new(None),
+    output: [],
+    steps: 0,
+    max_steps,
+    call_depth: 0,
+    max_call_depth,
+  }
+  vm.install_stdlib()
+  vm
+}
+
+///| Register a MoonBit host function callable directly from Lua scripts.
+pub fn Vm::register_fn(
+  self : Vm,
+  name : String,
+  func : (Array[LuaValue]) -> Result[LuaValue, LuaError],
+) -> Unit {
+  self.globals.bind(name, HostFn(name, HostCallback(func)))
+}
+
+///| Set a global Lua variable from the MoonBit host.
+pub fn Vm::set_global(self : Vm, name : String, value : LuaValue) -> Unit {
+  self.globals.bind(name, value)
+}
+
+///| Read a global Lua variable from the MoonBit host.
+pub fn Vm::get_global(self : Vm, name : String) -> LuaValue {
+  self.globals.lookup(name).unwrap_or(Nil)
+}
+
+fn Vm::install_stdlib(self : Vm) -> Unit {
+  self.register_fn("print", fn(args) {
+    let parts : Array[String] = []
+    for v in args {
+      parts.push(lua_tostring(v))
+    }
+    self.output.push(parts.join("\t"))
+    Ok(Nil)
+  })
+  self.register_fn("tostring", fn(args) {
+    if args.length() > 0 {
+      Ok(Str(lua_tostring(args[0])))
+    } else {
+      Ok(Str("nil"))
+    }
+  })
+  self.register_fn("tonumber", fn(args) {
+    if args.length() == 0 {
+      return Ok(Nil)
+    }
+    match args[0] {
+      Int(i) => Ok(Int(i))
+      Float(f) => Ok(Float(f))
+      Str(s) => Ok(parse_lua_number(s).unwrap_or(Nil))
+      _ => Ok(Nil)
+    }
+  })
+  self.register_fn("type", fn(args) {
+    let v = if args.length() > 0 { args[0] } else { Nil }
+    Ok(Str(lua_type_name(v)))
+  })
+  self.register_fn("assert", fn(args) {
+    let cond = if args.length() > 0 { args[0] } else { Nil }
+    if is_truthy(cond) {
+      Ok(cond)
+    } else {
+      let msg = if args.length() > 1 {
+        lua_tostring(args[1])
+      } else {
+        "assertion failed!"
+      }
+      Err(RuntimeError(msg))
+    }
+  })
+  self.register_fn("error", fn(args) {
+    let msg = if args.length() > 0 { lua_tostring(args[0]) } else { "error" }
+    Err(RuntimeError(msg))
+  })
+  self.register_fn("pcall", fn(args) {
+    if args.length() == 0 {
+      return Err(RuntimeError("bad argument #1 to 'pcall' (value expected)"))
+    }
+    let fn_val = args[0]
+    let call_args : Array[LuaValue] = []
+    for i = 1; i < args.length(); i = i + 1 {
+      call_args.push(args[i])
+    }
+    match self.call_value(fn_val, call_args) {
+      Ok(_) => Ok(Bool(true))
+      Err(StepBudgetExceeded(limit)) => Err(StepBudgetExceeded(limit))
+      Err(CallDepthExceeded(limit)) => Err(CallDepthExceeded(limit))
+      Err(_) => Ok(Bool(false))
+    }
+  })
+
+  // math library
+  let math_tbl = LuaTable::new()
+  let _ = math_tbl.set(Str("pi"), Float(3.141592653589793))
+  let _ = math_tbl.set(Str("maxinteger"), Int(9223372036854775807L))
+  let _ = math_tbl.set(Str("mininteger"), Int(-9223372036854775808L))
+  let _ = math_tbl.set(
+    Str("abs"),
+    HostFn("math.abs", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.abs expects 1 argument"))
+      }
+      match args[0] {
+        Int(i) => Ok(Int(if i < 0L { -i } else { i }))
+        Float(f) => Ok(Float(if f < 0.0 { -f } else { f }))
+        _ => Err(RuntimeError("math.abs expects number"))
+      }
+    })),
+  )
+  let _ = math_tbl.set(
+    Str("floor"),
+    HostFn("math.floor", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.floor expects 1 argument"))
+      }
+      match args[0] {
+        Int(i) => Ok(Int(i))
+        Float(f) => Ok(Int(f.floor().to_int64()))
+        _ => Err(RuntimeError("math.floor expects number"))
+      }
+    })),
+  )
+  let _ = math_tbl.set(
+    Str("ceil"),
+    HostFn("math.ceil", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.ceil expects 1 argument"))
+      }
+      match args[0] {
+        Int(i) => Ok(Int(i))
+        Float(f) => Ok(Int(f.ceil().to_int64()))
+        _ => Err(RuntimeError("math.ceil expects number"))
+      }
+    })),
+  )
+  let _ = math_tbl.set(
+    Str("sqrt"),
+    HostFn("math.sqrt", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.sqrt expects 1 argument"))
+      }
+      match to_float(args[0]) {
+        Some(f) => Ok(Float(f.sqrt()))
+        None => Err(RuntimeError("math.sqrt expects number"))
+      }
+    })),
+  )
+  let _ = math_tbl.set(
+    Str("max"),
+    HostFn("math.max", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.max expects at least 1 argument"))
+      }
+      let mut best = args[0]
+      for i = 1; i < args.length(); i = i + 1 {
+        match (to_float(best), to_float(args[i])) {
+          (Some(a), Some(b)) => if b > a { best = args[i] }
+          _ => return Err(RuntimeError("math.max expects numbers"))
+        }
+      }
+      Ok(best)
+    })),
+  )
+  let _ = math_tbl.set(
+    Str("min"),
+    HostFn("math.min", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("math.min expects at least 1 argument"))
+      }
+      let mut best = args[0]
+      for i = 1; i < args.length(); i = i + 1 {
+        match (to_float(best), to_float(args[i])) {
+          (Some(a), Some(b)) => if b < a { best = args[i] }
+          _ => return Err(RuntimeError("math.min expects numbers"))
+        }
+      }
+      Ok(best)
+    })),
+  )
+  self.globals.bind("math", Table(math_tbl))
+
+  // string library
+  let str_tbl = LuaTable::new()
+  let _ = str_tbl.set(
+    Str("len"),
+    HostFn("string.len", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("string.len expects 1 argument"))
+      }
+      match args[0] {
+        Str(s) => Ok(Int(s.length().to_int64()))
+        _ => Err(RuntimeError("string.len expects string"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("upper"),
+    HostFn("string.upper", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("string.upper expects 1 argument"))
+      }
+      match args[0] {
+        Str(s) => Ok(Str(s.to_upper()))
+        _ => Err(RuntimeError("string.upper expects string"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("lower"),
+    HostFn("string.lower", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("string.lower expects 1 argument"))
+      }
+      match args[0] {
+        Str(s) => Ok(Str(s.to_lower()))
+        _ => Err(RuntimeError("string.lower expects string"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("rep"),
+    HostFn("string.rep", HostCallback(fn(args) {
+      if args.length() < 2 {
+        return Err(RuntimeError("string.rep expects string and count"))
+      }
+      match (args[0], to_exact_int(args[1])) {
+        (Str(s), Some(count)) => {
+          let sep = if args.length() >= 3 {
+            match args[2] {
+              Str(sp) => sp
+              _ => ""
+            }
+          } else {
+            ""
+          }
+          let buf = StringBuilder()
+          let n = count.to_int()
+          for i = 0; i < n; i = i + 1 {
+            if i > 0 && sep.length() > 0 {
+              buf.write_string(sep)
+            }
+            buf.write_string(s)
+          }
+          Ok(Str(buf.to_string()))
+        }
+        _ => Err(RuntimeError("invalid arguments to string.rep"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("reverse"),
+    HostFn("string.reverse", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("string.reverse expects 1 argument"))
+      }
+      match args[0] {
+        Str(s) => {
+          let chars = s.to_array()
+          let buf = StringBuilder()
+          let mut i = chars.length() - 1
+          while i >= 0 {
+            buf.write_char(chars[i])
+            i -= 1
+          }
+          Ok(Str(buf.to_string()))
+        }
+        _ => Err(RuntimeError("string.reverse expects string"))
+      }
+    })),
+  )
+  self.globals.bind("string", Table(str_tbl))
+
+  // table library
+  let table_tbl = LuaTable::new()
+  let _ = table_tbl.set(
+    Str("insert"),
+    HostFn("table.insert", HostCallback(fn(args) {
+      if args.length() < 2 {
+        return Err(RuntimeError("table.insert expects table and value"))
+      }
+      match args[0] {
+        Table(t) => {
+          let len = t.seq_len()
+          if args.length() == 2 {
+            let _ = t.set(Int(len + 1L), args[1])
+            Ok(Nil)
+          } else {
+            match to_exact_int(args[1]) {
+              Some(pos) => {
+                let mut idx = len
+                while idx >= pos {
+                  let _ = t.set(Int(idx + 1L), t.get(Int(idx)))
+                  idx -= 1L
+                }
+                let _ = t.set(Int(pos), args[2])
+                Ok(Nil)
+              }
+              None => Err(RuntimeError("table.insert position must be integer"))
+            }
+          }
+        }
+        _ => Err(RuntimeError("table.insert expects table"))
+      }
+    })),
+  )
+  let _ = table_tbl.set(
+    Str("remove"),
+    HostFn("table.remove", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("table.remove expects table"))
+      }
+      match args[0] {
+        Table(t) => {
+          let len = t.seq_len()
+          if len == 0L {
+            return Ok(Nil)
+          }
+          let pos = if args.length() >= 2 {
+            match to_exact_int(args[1]) {
+              Some(p) => p
+              None => return Err(RuntimeError("table.remove position must be integer"))
+            }
+          } else {
+            len
+          }
+          let removed = t.get(Int(pos))
+          let mut idx = pos
+          while idx < len {
+            let _ = t.set(Int(idx), t.get(Int(idx + 1L)))
+            idx += 1L
+          }
+          let _ = t.set(Int(len), Nil)
+          Ok(removed)
+        }
+        _ => Err(RuntimeError("table.remove expects table"))
+      }
+    })),
+  )
+  let _ = table_tbl.set(
+    Str("concat"),
+    HostFn("table.concat", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("table.concat expects table"))
+      }
+      match args[0] {
+        Table(t) => {
+          let sep = if args.length() >= 2 { lua_tostring(args[1]) } else { "" }
+          let len = t.seq_len()
+          let parts : Array[String] = []
+          let mut i : Int64 = 1L
+          while i <= len {
+            parts.push(lua_tostring(t.get(Int(i))))
+            i += 1L
+          }
+          Ok(Str(parts.join(sep)))
+        }
+        _ => Err(RuntimeError("table.concat expects table"))
+      }
+    })),
+  )
+  self.globals.bind("table", Table(table_tbl))
+}
+
+fn Vm::tick(self : Vm) -> Result[Unit, LuaError] {
+  self.steps += 1
+  if self.steps > self.max_steps {
+    Err(StepBudgetExceeded(self.max_steps))
+  } else {
+    Ok(())
+  }
+}
+
+fn Vm::call_value(
+  self : Vm,
+  callee : LuaValue,
+  args : Array[LuaValue],
+) -> Result[LuaValue, LuaError] {
+  match self.tick() {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  self.call_depth += 1
+  if self.call_depth > self.max_call_depth {
+    self.call_depth -= 1
+    return Err(CallDepthExceeded(self.max_call_depth))
+  }
+  let result = match callee {
+    HostFn(_, HostCallback(f)) => f(args)
+    Closure(c) => {
+      let frame = EnvFrame::new(Some(c.captured))
+      for i = 0; i < c.params.length(); i = i + 1 {
+        let v = if i < args.length() { args[i] } else { Nil }
+        frame.bind(c.params[i], v)
+      }
+      match self.exec_block(c.body, frame) {
+        Ok(Return(v)) => Ok(v)
+        Ok(_) => Ok(Nil)
+        Err(e) => Err(e)
+      }
+    }
+    other => Err(RuntimeError("attempt to call a " + lua_type_name(other) + " value"))
+  }
+  self.call_depth -= 1
+  result
+}
+
+fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, LuaError] {
+  match self.tick() {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  match expr {
+    Lit(v) => Ok(v)
+    Var(name) => Ok(env.lookup(name).unwrap_or(Nil))
+    FuncExpr(params, body) => {
+      let id = next_fn_id.val
+      next_fn_id.val = id + 1
+      Ok(Closure({ id, params, body, captured: env }))
+    }
+    TableLit(fields) => {
+      let tbl = LuaTable::new()
+      let mut seq_idx : Int64 = 1L
+      for field in fields {
+        match field {
+          Positional(e) => {
+            let v = match self.eval_expr(e, env) {
+              Ok(val) => val
+              Err(err) => return Err(err)
+            }
+            match tbl.set(Int(seq_idx), v) {
+              Err(err) => return Err(err)
+              Ok(_) => ()
+            }
+            seq_idx += 1L
+          }
+          Named(k, e) => {
+            let v = match self.eval_expr(e, env) {
+              Ok(val) => val
+              Err(err) => return Err(err)
+            }
+            match tbl.set(Str(k), v) {
+              Err(err) => return Err(err)
+              Ok(_) => ()
+            }
+          }
+          Indexed(ke, ve) => {
+            let k = match self.eval_expr(ke, env) {
+              Ok(val) => val
+              Err(err) => return Err(err)
+            }
+            let v = match self.eval_expr(ve, env) {
+              Ok(val) => val
+              Err(err) => return Err(err)
+            }
+            match tbl.set(k, v) {
+              Err(err) => return Err(err)
+              Ok(_) => ()
+            }
+          }
+        }
+      }
+      Ok(Table(tbl))
+    }
+    Index(obj_e, key_e) => {
+      let obj = match self.eval_expr(obj_e, env) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let key = match self.eval_expr(key_e, env) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      match obj {
+        Table(t) => Ok(t.get(key))
+        other =>
+          Err(RuntimeError("attempt to index a " + lua_type_name(other) + " value"))
+      }
+    }
+    Unary(op, inner) => {
+      let v = match self.eval_expr(inner, env) {
+        Ok(val) => val
+        Err(e) => return Err(e)
+      }
+      match op {
+        "-" =>
+          match v {
+            Int(i) => Ok(Int(-i))
+            Float(f) => Ok(Float(-f))
+            _ => Err(RuntimeError("attempt to negate non-number"))
+          }
+        "not" => Ok(Bool(!is_truthy(v)))
+        "#" =>
+          match v {
+            Str(s) => Ok(Int(s.length().to_int64()))
+            Table(t) => Ok(Int(t.seq_len()))
+            other =>
+              Err(
+                RuntimeError(
+                  "attempt to get length of a " + lua_type_name(other) + " value",
+                ),
+              )
+          }
+        "~" =>
+          match to_exact_int(v) {
+            Some(i) => Ok(Int(i.lnot()))
+            None => Err(RuntimeError("bitwise NOT requires integer"))
+          }
+        _ => Err(RuntimeError("unknown unary op: " + op))
+      }
+    }
+    Binary("and", l, r) => {
+      let lv = match self.eval_expr(l, env) {
+        Ok(val) => val
+        Err(e) => return Err(e)
+      }
+      if is_truthy(lv) {
+        self.eval_expr(r, env)
+      } else {
+        Ok(lv)
+      }
+    }
+    Binary("or", l, r) => {
+      let lv = match self.eval_expr(l, env) {
+        Ok(val) => val
+        Err(e) => return Err(e)
+      }
+      if is_truthy(lv) {
+        Ok(lv)
+      } else {
+        self.eval_expr(r, env)
+      }
+    }
+    Binary(op, l, r) => {
+      let lv = match self.eval_expr(l, env) {
+        Ok(val) => val
+        Err(e) => return Err(e)
+      }
+      let rv = match self.eval_expr(r, env) {
+        Ok(val) => val
+        Err(e) => return Err(e)
+      }
+      eval_binary(op, lv, rv)
+    }
+    Call(callee_e, arg_es) => {
+      let callee = match self.eval_expr(callee_e, env) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let args : Array[LuaValue] = []
+      for ae in arg_es {
+        match self.eval_expr(ae, env) {
+          Ok(v) => args.push(v)
+          Err(e) => return Err(e)
+        }
+      }
+      self.call_value(callee, args)
+    }
+    MethodCall(obj_e, method_name, arg_es) => {
+      let obj = match self.eval_expr(obj_e, env) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let callee = match obj {
+        Table(t) => t.get(Str(method_name))
+        other =>
+          return Err(
+            RuntimeError("attempt to index a " + lua_type_name(other) + " value"),
+          )
+      }
+      let args : Array[LuaValue] = [obj]
+      for ae in arg_es {
+        match self.eval_expr(ae, env) {
+          Ok(v) => args.push(v)
+          Err(e) => return Err(e)
+        }
+      }
+      self.call_value(callee, args)
+    }
+  }
+}
+
+fn eval_binary(op : String, lv : LuaValue, rv : LuaValue) -> Result[LuaValue, LuaError] {
+  match op {
+    "==" => return Ok(Bool(lua_eq(lv, rv)))
+    "~=" => return Ok(Bool(!lua_eq(lv, rv)))
+    ".." => return Ok(Str(lua_tostring(lv) + lua_tostring(rv)))
+    _ => ()
+  }
+  // Exact integer fast path (Lua 5.3 preserves Int64 when both operands are Int)
+  match (op, lv, rv) {
+    ("+", Int(a), Int(b)) => return Ok(Int(a + b))
+    ("-", Int(a), Int(b)) => return Ok(Int(a - b))
+    ("*", Int(a), Int(b)) => return Ok(Int(a * b))
+    ("//", Int(a), Int(b)) =>
+      if b == 0L {
+        return Err(RuntimeError("attempt to divide by zero"))
+      } else {
+        return Ok(Int(lua_floor_div_int(a, b)))
+      }
+    ("%", Int(a), Int(b)) =>
+      if b == 0L {
+        return Err(RuntimeError("attempt to perform 'n%0'"))
+      } else {
+        return Ok(Int(lua_mod_int(a, b)))
+      }
+    ("&", _, _) | ("|", _, _) | ("~", _, _) | ("<<", _, _) | (">>", _, _) =>
+      match (to_exact_int(lv), to_exact_int(rv)) {
+        (Some(a), Some(b)) =>
+          return match op {
+            "&" => Ok(Int(a & b))
+            "|" => Ok(Int(a | b))
+            "~" => Ok(Int(a ^ b))
+            "<<" => Ok(Int(a << b.to_int()))
+            ">>" => Ok(Int((a.reinterpret_as_uint64() >> b.to_int()).reinterpret_as_int64()))
+            _ => Err(RuntimeError("unreachable"))
+          }
+        _ => return Err(RuntimeError("bitwise operation requires integer operands"))
+      }
+    ("<", Str(a), Str(b)) => return Ok(Bool(a < b))
+    ("<=", Str(a), Str(b)) => return Ok(Bool(a <= b))
+    (">", Str(a), Str(b)) => return Ok(Bool(a > b))
+    (">=", Str(a), Str(b)) => return Ok(Bool(a >= b))
+    _ => ()
+  }
+  // Floating-point / mixed Int+Float path
+  match (to_float(lv), to_float(rv)) {
+    (Some(a), Some(b)) =>
+      match op {
+        "+" => Ok(Float(a + b))
+        "-" => Ok(Float(a - b))
+        "*" => Ok(Float(a * b))
+        "/" => Ok(Float(a / b))
+        "//" => Ok(Float((a / b).floor()))
+        "%" => Ok(Float(a - (a / b).floor() * b))
+        "^" => Ok(Float(@math.pow(a, b)))
+        "<" => Ok(Bool(a < b))
+        "<=" => Ok(Bool(a <= b))
+        ">" => Ok(Bool(a > b))
+        ">=" => Ok(Bool(a >= b))
+        _ => Err(RuntimeError("unsupported numeric op: " + op))
+      }
+    _ => Err(RuntimeError("attempt to perform '" + op + "' on incompatible types"))
+  }
+}
+
+fn Vm::exec_block(
+  self : Vm,
+  stmts : Array[Stmt],
+  env : EnvFrame,
+) -> Result[ControlFlow, LuaError] {
+  for stmt in stmts {
+    match self.tick() {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    match stmt {
+      LocalAssign(names, exprs) => {
+        let vals : Array[LuaValue] = []
+        for e in exprs {
+          match self.eval_expr(e, env) {
+            Ok(v) => vals.push(v)
+            Err(err) => return Err(err)
+          }
+        }
+        for i = 0; i < names.length(); i = i + 1 {
+          let v = if i < vals.length() { vals[i] } else { Nil }
+          env.bind(names[i], v)
+        }
+      }
+      LocalFunc(name, params, body) => {
+        // Define name first so recursive local functions capture themselves.
+        env.bind(name, Nil)
+        let id = next_fn_id.val
+        next_fn_id.val = id + 1
+        env.bind(name, Closure({ id, params, body, captured: env }))
+      }
+      Assign(targets, exprs) => {
+        let vals : Array[LuaValue] = []
+        for e in exprs {
+          match self.eval_expr(e, env) {
+            Ok(v) => vals.push(v)
+            Err(err) => return Err(err)
+          }
+        }
+        for i = 0; i < targets.length(); i = i + 1 {
+          let v = if i < vals.length() { vals[i] } else { Nil }
+          match targets[i] {
+            LVar(name) =>
+              if !env.assign_existing(name, v) {
+                self.globals.bind(name, v)
+              }
+            LIndex(obj_e, key_e) => {
+              let obj = match self.eval_expr(obj_e, env) {
+                Ok(o) => o
+                Err(err) => return Err(err)
+              }
+              let key = match self.eval_expr(key_e, env) {
+                Ok(k) => k
+                Err(err) => return Err(err)
+              }
+              match obj {
+                Table(t) =>
+                  match t.set(key, v) {
+                    Err(err) => return Err(err)
+                    Ok(_) => ()
+                  }
+                other =>
+                  return Err(
+                    RuntimeError(
+                      "attempt to index a " + lua_type_name(other) + " value",
+                    ),
+                  )
+              }
+            }
+          }
+        }
+      }
+      ExprStmt(expr) =>
+        match self.eval_expr(expr, env) {
+          Ok(_) => ()
+          Err(err) => return Err(err)
+        }
+      IfStmt(cond, then_b, elseifs, else_b) => {
+        let cv = match self.eval_expr(cond, env) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        if is_truthy(cv) {
+          let sub = EnvFrame::new(Some(env))
+          match self.exec_block(then_b, sub) {
+            Ok(Normal) => ()
+            other => return other
+          }
+        } else {
+          let mut matched = false
+          for pair in elseifs {
+            let ec = match self.eval_expr(pair.0, env) {
+              Ok(v) => v
+              Err(err) => return Err(err)
+            }
+            if is_truthy(ec) {
+              matched = true
+              let sub = EnvFrame::new(Some(env))
+              match self.exec_block(pair.1, sub) {
+                Ok(Normal) => break
+                other => return other
+              }
+            }
+          }
+          if !matched && else_b.length() > 0 {
+            let sub = EnvFrame::new(Some(env))
+            match self.exec_block(else_b, sub) {
+              Ok(Normal) => ()
+              other => return other
+            }
+          }
+        }
+      }
+      WhileStmt(cond, body) =>
+        while true {
+          let cv = match self.eval_expr(cond, env) {
+            Ok(v) => v
+            Err(err) => return Err(err)
+          }
+          if !is_truthy(cv) {
+            break
+          }
+          let sub = EnvFrame::new(Some(env))
+          match self.exec_block(body, sub) {
+            Ok(Normal) => ()
+            Ok(Break) => break
+            Ok(Return(v)) => return Ok(Return(v))
+            Err(err) => return Err(err)
+          }
+        }
+      RepeatStmt(body, cond) =>
+        while true {
+          let sub = EnvFrame::new(Some(env))
+          match self.exec_block(body, sub) {
+            Ok(Normal) => ()
+            Ok(Break) => break
+            Ok(Return(v)) => return Ok(Return(v))
+            Err(err) => return Err(err)
+          }
+          // In Lua, `until` condition can see locals declared inside `repeat` block.
+          let cv = match self.eval_expr(cond, sub) {
+            Ok(v) => v
+            Err(err) => return Err(err)
+          }
+          if is_truthy(cv) {
+            break
+          }
+        }
+      NumForStmt(var_name, start_e, stop_e, step_e, body) => {
+        let start_v = match self.eval_expr(start_e, env) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        let stop_v = match self.eval_expr(stop_e, env) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        let step_v = match step_e {
+          Some(se) =>
+            match self.eval_expr(se, env) {
+              Ok(v) => v
+              Err(err) => return Err(err)
+            }
+          None => Int(1L)
+        }
+        match (start_v, stop_v, step_v) {
+          (Int(s0), Int(lim), Int(step)) => {
+            if step == 0L {
+              return Err(RuntimeError("'for' step is zero"))
+            }
+            let mut cur = s0
+            while (step > 0L && cur <= lim) || (step < 0L && cur >= lim) {
+              let sub = EnvFrame::new(Some(env))
+              sub.bind(var_name, Int(cur))
+              match self.exec_block(body, sub) {
+                Ok(Normal) => ()
+                Ok(Break) => break
+                Ok(Return(v)) => return Ok(Return(v))
+                Err(err) => return Err(err)
+              }
+              cur += step
+            }
+          }
+          _ =>
+            match (to_float(start_v), to_float(stop_v), to_float(step_v)) {
+              (Some(s0), Some(lim), Some(step)) => {
+                if step == 0.0 {
+                  return Err(RuntimeError("'for' step is zero"))
+                }
+                let mut cur = s0
+                while (step > 0.0 && cur <= lim) || (step < 0.0 && cur >= lim) {
+                  let sub = EnvFrame::new(Some(env))
+                  sub.bind(var_name, Float(cur))
+                  match self.exec_block(body, sub) {
+                    Ok(Normal) => ()
+                    Ok(Break) => break
+                    Ok(Return(v)) => return Ok(Return(v))
+                    Err(err) => return Err(err)
+                  }
+                  cur += step
+                }
+              }
+              _ => return Err(RuntimeError("'for' limits must be numbers"))
+            }
+        }
+      }
+      BreakStmt => return Ok(Break)
+      ReturnStmt(opt) =>
+        match opt {
+          None => return Ok(Return(Nil))
+          Some(expr) =>
+            match self.eval_expr(expr, env) {
+              Ok(v) => return Ok(Return(v))
+              Err(err) => return Err(err)
+            }
+        }
+    }
+  }
+  Ok(Normal)
+}
+
+///| Execute a Lua 5.3 chunk inside this VM, returning its result and captured output.
+pub fn Vm::eval(self : Vm, src : String) -> Result[ExecResult, LuaError] {
+  let block = match parse_chunk(src) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  let chunk_env = EnvFrame::new(Some(self.globals))
+  let start_steps = self.steps
+  let out_start = self.output.length()
+  match self.exec_block(block, chunk_env) {
+    Err(e) => Err(e)
+    Ok(flow) => {
+      let ret = match flow {
+        Return(v) => v
+        _ => Nil
+      }
+      let chunk_out : Array[String] = []
+      for i = out_start; i < self.output.length(); i = i + 1 {
+        chunk_out.push(self.output[i])
+      }
+      Ok({
+        value: ret,
+        output: chunk_out,
+        steps_used: self.steps - start_steps,
+      })
+    }
+  }
+}
