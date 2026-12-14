@@ -188,6 +188,33 @@ pub fn lua_type_name(v : LuaValue) -> String {
   }
 }
 
+///| Format a Double matching Lua 5.3's `tostring` convention (integral floats end in `.0`).
+pub fn format_lua_float(f : Double) -> String {
+  if f != f {
+    return "-nan"
+  }
+  let s = f.to_string()
+  if s == "Infinity" {
+    return "inf"
+  }
+  if s == "-Infinity" {
+    return "-inf"
+  }
+  let chars = s.to_array()
+  let mut has_dot_or_exp = false
+  for c in chars {
+    if c == '.' || c == 'e' || c == 'E' {
+      has_dot_or_exp = true
+      break
+    }
+  }
+  if has_dot_or_exp {
+    s
+  } else {
+    s + ".0"
+  }
+}
+
 ///| Lua `tostring(v)` formatting.
 pub fn lua_tostring(v : LuaValue) -> String {
   match v {
@@ -195,7 +222,7 @@ pub fn lua_tostring(v : LuaValue) -> String {
     Bool(true) => "true"
     Bool(false) => "false"
     Int(i) => i.to_string()
-    Float(f) => f.to_string()
+    Float(f) => format_lua_float(f)
     Str(s) => s
     Table(t) => "table: #" + t.id.to_string()
     Closure(c) => "function: #" + c.id.to_string()
@@ -203,20 +230,43 @@ pub fn lua_tostring(v : LuaValue) -> String {
   }
 }
 
-///| Convert LuaValue to Double if numeric.
-fn to_float(v : LuaValue) -> Double? {
+///| Coerce a LuaValue for arithmetic per Lua 5.3 §3.4.3: strings convert to Float.
+fn coerce_arith(v : LuaValue) -> LuaValue? {
   match v {
-    Int(i) => Some(i.to_double())
-    Float(f) => Some(f)
+    Int(_) | Float(_) => Some(v)
+    Str(s) =>
+      match parse_lua_number(s) {
+        Some(Int(i)) => Some(Float(i.to_double()))
+        Some(Float(f)) => Some(Float(f))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///| Coerce a LuaValue to numeric (Int or Float), preserving Int for bitwise ops.
+fn coerce_numeric(v : LuaValue) -> LuaValue? {
+  match v {
+    Int(_) | Float(_) => Some(v)
+    Str(s) => parse_lua_number(s)
+    _ => None
+  }
+}
+
+///| Convert LuaValue to Double if numeric (including numeric string coercion).
+fn to_float(v : LuaValue) -> Double? {
+  match coerce_numeric(v) {
+    Some(Int(i)) => Some(i.to_double())
+    Some(Float(f)) => Some(f)
     _ => None
   }
 }
 
 ///| Convert LuaValue to exact Int64 if integer-valued (for Lua 5.3 bitwise ops).
 fn to_exact_int(v : LuaValue) -> Int64? {
-  match v {
-    Int(i) => Some(i)
-    Float(f) => {
+  match coerce_numeric(v) {
+    Some(Int(i)) => Some(i)
+    Some(Float(f)) => {
       let i = f.to_int64()
       if i.to_double() == f {
         Some(i)
@@ -225,6 +275,36 @@ fn to_exact_int(v : LuaValue) -> Int64? {
       }
     }
     _ => None
+  }
+}
+
+///| Lua 5.3 logical left shift: >=64 yields 0, negative shift reverses direction.
+pub fn lua_shl(a : Int64, b : Int64) -> Int64 {
+  if b < 0L {
+    if b <= -64L {
+      0L
+    } else {
+      (a.reinterpret_as_uint64() >> (-b).to_int()).reinterpret_as_int64()
+    }
+  } else if b >= 64L {
+    0L
+  } else {
+    a << b.to_int()
+  }
+}
+
+///| Lua 5.3 logical right shift: >=64 yields 0, negative shift reverses direction.
+pub fn lua_shr(a : Int64, b : Int64) -> Int64 {
+  if b < 0L {
+    if b <= -64L {
+      0L
+    } else {
+      a << (-b).to_int()
+    }
+  } else if b >= 64L {
+    0L
+  } else {
+    (a.reinterpret_as_uint64() >> b.to_int()).reinterpret_as_int64()
   }
 }
 
