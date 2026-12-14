@@ -1,0 +1,5 @@
+print(1 + 0.0)
+print(4 / 2)
+print(2 ^ 3)
+print(1.5 + 2.5)
+print(tostring(3.0), tostring(3.25), tostring(3))

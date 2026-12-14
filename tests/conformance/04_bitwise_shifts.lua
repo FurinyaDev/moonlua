@@ -1,0 +1,7 @@
+print(0xF0 & 0x3C)
+print(0x0F | 0xA0)
+print(0xFF ~ 0x0F)
+print(~0)
+print(1 << 5, 32 >> 2)
+print(1 << 64, 1 >> 64)
+print(16 << -2, 4 >> -2)
