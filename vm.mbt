@@ -53,14 +53,20 @@ fn Vm::install_stdlib(self : Vm) -> Unit {
   self.register_fn("print", fn(args) {
     let parts : Array[String] = []
     for v in args {
-      parts.push(lua_tostring(v))
+      match self.value_to_string(v) {
+        Ok(s) => parts.push(s)
+        Err(e) => return Err(e)
+      }
     }
     self.output.push(parts.join("\t"))
     Ok(Nil)
   })
   self.register_fn("tostring", fn(args) {
     if args.length() > 0 {
-      Ok(Str(lua_tostring(args[0])))
+      match self.value_to_string(args[0]) {
+        Ok(s) => Ok(Str(s))
+        Err(e) => Err(e)
+      }
     } else {
       Ok(Str("nil"))
     }
@@ -108,7 +114,7 @@ fn Vm::install_stdlib(self : Vm) -> Unit {
           Some(mt) =>
             match mt.get(Str("__metatable")) {
               Nil => Ok(Table(mt))
-              protected => Ok(protected)
+              guarded => Ok(guarded)
             }
         }
       _ => Ok(Nil)
@@ -553,6 +559,18 @@ fn Vm::table_newindex(
   Err(RuntimeError("loop in settable"))
 }
 
+fn Vm::value_to_string(self : Vm, v : LuaValue) -> Result[String, LuaError] {
+  match get_metamethod(v, "__tostring") {
+    Some(mm) =>
+      match self.call_value(mm, [v]) {
+        Ok(Str(s)) => Ok(s)
+        Ok(other) => Ok(lua_tostring(other))
+        Err(e) => Err(e)
+      }
+    None => Ok(lua_tostring(v))
+  }
+}
+
 fn Vm::call_value(
   self : Vm,
   callee : LuaValue,
@@ -581,7 +599,17 @@ fn Vm::call_value(
         Err(e) => Err(e)
       }
     }
-    other => Err(RuntimeError("attempt to call a " + lua_type_name(other) + " value"))
+    other =>
+      match get_metamethod(other, "__call") {
+        Some(mm) => {
+          let call_args : Array[LuaValue] = [other]
+          for a in args {
+            call_args.push(a)
+          }
+          self.call_value(mm, call_args)
+        }
+        None => Err(RuntimeError("attempt to call a " + lua_type_name(other) + " value"))
+      }
   }
   self.call_depth -= 1
   result
@@ -671,7 +699,11 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
         "#" =>
           match v {
             Str(s) => Ok(Int(s.length().to_int64()))
-            Table(t) => Ok(Int(t.seq_len()))
+            Table(t) =>
+              match get_metamethod(v, "__len") {
+                Some(mm) => self.call_value(mm, [v, v])
+                None => Ok(Int(t.seq_len()))
+              }
             other =>
               Err(
                 RuntimeError(
