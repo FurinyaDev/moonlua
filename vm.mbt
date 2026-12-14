@@ -693,7 +693,11 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
           match coerce_arith(v) {
             Some(Int(i)) => Ok(Int(-i))
             Some(Float(f)) => Ok(Float(-f))
-            _ => Err(RuntimeError("attempt to negate non-number"))
+            _ =>
+              match get_metamethod(v, "__unm") {
+                Some(mm) => self.call_value(mm, [v, v])
+                None => Err(RuntimeError("attempt to negate non-number"))
+              }
           }
         "not" => Ok(Bool(!is_truthy(v)))
         "#" =>
@@ -750,7 +754,7 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
         Ok(val) => val
         Err(e) => return Err(e)
       }
-      eval_binary(op, lv, rv)
+      self.eval_binary_vm(op, lv, rv)
     }
     Call(callee_e, arg_es) => {
       let callee = match self.eval_expr(callee_e, env) {
@@ -784,6 +788,142 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
       }
       self.call_value(callee, args)
     }
+  }
+}
+
+fn bin_metamethod_name(op : String) -> String? {
+  match op {
+    "+" => Some("__add")
+    "-" => Some("__sub")
+    "*" => Some("__mul")
+    "/" => Some("__div")
+    "//" => Some("__idiv")
+    "%" => Some("__mod")
+    "^" => Some("__pow")
+    ".." => Some("__concat")
+    _ => None
+  }
+}
+
+fn find_bin_metamethod(lv : LuaValue, rv : LuaValue, name : String) -> LuaValue? {
+  match get_metamethod(lv, name) {
+    Some(mm) => Some(mm)
+    None => get_metamethod(rv, name)
+  }
+}
+
+fn Vm::eval_binary_vm(
+  self : Vm,
+  op : String,
+  lv : LuaValue,
+  rv : LuaValue,
+) -> Result[LuaValue, LuaError] {
+  match op {
+    "==" | "~=" => {
+      let mut eq = lua_eq(lv, rv)
+      if !eq {
+        match (lv, rv) {
+          (Table(_), Table(_)) =>
+            match find_bin_metamethod(lv, rv, "__eq") {
+              Some(mm) =>
+                match self.call_value(mm, [lv, rv]) {
+                  Ok(res) => eq = is_truthy(res)
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+          _ => ()
+        }
+      }
+      return Ok(Bool(if op == "==" { eq } else { !eq }))
+    }
+    ".." =>
+      match (lv, rv) {
+        (Str(_) | Int(_) | Float(_), Str(_) | Int(_) | Float(_)) =>
+          return Ok(Str(lua_tostring(lv) + lua_tostring(rv)))
+        _ =>
+          match find_bin_metamethod(lv, rv, "__concat") {
+            Some(mm) => return self.call_value(mm, [lv, rv])
+            None =>
+              return Err(
+                RuntimeError(
+                  "attempt to concatenate a " + lua_type_name(lv) + " value",
+                ),
+              )
+          }
+      }
+    "<" | ">" | "<=" | ">=" =>
+      match (lv, rv) {
+        (Str(_), Str(_)) | (Int(_) | Float(_), Int(_) | Float(_)) =>
+          return eval_binary(op, lv, rv)
+        _ =>
+          if op == "<" {
+            match find_bin_metamethod(lv, rv, "__lt") {
+              Some(mm) =>
+                return match self.call_value(mm, [lv, rv]) {
+                  Ok(v) => Ok(Bool(is_truthy(v)))
+                  Err(e) => Err(e)
+                }
+              None => ()
+            }
+          } else if op == ">" {
+            match find_bin_metamethod(rv, lv, "__lt") {
+              Some(mm) =>
+                return match self.call_value(mm, [rv, lv]) {
+                  Ok(v) => Ok(Bool(is_truthy(v)))
+                  Err(e) => Err(e)
+                }
+              None => ()
+            }
+          } else if op == "<=" {
+            match find_bin_metamethod(lv, rv, "__le") {
+              Some(mm) =>
+                return match self.call_value(mm, [lv, rv]) {
+                  Ok(v) => Ok(Bool(is_truthy(v)))
+                  Err(e) => Err(e)
+                }
+              None =>
+                match find_bin_metamethod(rv, lv, "__lt") {
+                  Some(mm) =>
+                    return match self.call_value(mm, [rv, lv]) {
+                      Ok(v) => Ok(Bool(!is_truthy(v)))
+                      Err(e) => Err(e)
+                    }
+                  None => ()
+                }
+            }
+          } else {
+            match find_bin_metamethod(rv, lv, "__le") {
+              Some(mm) =>
+                return match self.call_value(mm, [rv, lv]) {
+                  Ok(v) => Ok(Bool(is_truthy(v)))
+                  Err(e) => Err(e)
+                }
+              None =>
+                match find_bin_metamethod(lv, rv, "__lt") {
+                  Some(mm) =>
+                    return match self.call_value(mm, [lv, rv]) {
+                      Ok(v) => Ok(Bool(!is_truthy(v)))
+                      Err(e) => Err(e)
+                    }
+                  None => ()
+                }
+            }
+          }
+      }
+    _ => ()
+  }
+  match eval_binary(op, lv, rv) {
+    Ok(v) => Ok(v)
+    Err(orig_err) =>
+      match bin_metamethod_name(op) {
+        Some(mm_name) =>
+          match find_bin_metamethod(lv, rv, mm_name) {
+            Some(mm) => self.call_value(mm, [lv, rv])
+            None => Err(orig_err)
+          }
+        None => Err(orig_err)
+      }
   }
 }
 
