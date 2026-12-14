@@ -508,9 +508,9 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
       }
       match op {
         "-" =>
-          match v {
-            Int(i) => Ok(Int(-i))
-            Float(f) => Ok(Float(-f))
+          match coerce_arith(v) {
+            Some(Int(i)) => Ok(Int(-i))
+            Some(Float(f)) => Ok(Float(-f))
             _ => Err(RuntimeError("attempt to negate non-number"))
           }
         "not" => Ok(Bool(!is_truthy(v)))
@@ -611,8 +611,72 @@ fn eval_binary(op : String, lv : LuaValue, rv : LuaValue) -> Result[LuaValue, Lu
     ".." => return Ok(Str(lua_tostring(lv) + lua_tostring(rv)))
     _ => ()
   }
-  // Exact integer fast path (Lua 5.3 preserves Int64 when both operands are Int)
+  // Comparisons preserve string vs number distinction without numeric coercion
   match (op, lv, rv) {
+    ("<", Str(a), Str(b)) => return Ok(Bool(a < b))
+    ("<=", Str(a), Str(b)) => return Ok(Bool(a <= b))
+    (">", Str(a), Str(b)) => return Ok(Bool(a > b))
+    (">=", Str(a), Str(b)) => return Ok(Bool(a >= b))
+    ("<", Int(a), Int(b)) => return Ok(Bool(a < b))
+    ("<=", Int(a), Int(b)) => return Ok(Bool(a <= b))
+    (">", Int(a), Int(b)) => return Ok(Bool(a > b))
+    (">=", Int(a), Int(b)) => return Ok(Bool(a >= b))
+    ("<", _, _) | ("<=", _, _) | (">", _, _) | (">=", _, _) =>
+      match (lv, rv) {
+        (Int(_) | Float(_), Int(_) | Float(_)) =>
+          match (to_float(lv), to_float(rv)) {
+            (Some(a), Some(b)) =>
+              return match op {
+                "<" => Ok(Bool(a < b))
+                "<=" => Ok(Bool(a <= b))
+                ">" => Ok(Bool(a > b))
+                ">=" => Ok(Bool(a >= b))
+                _ => Err(RuntimeError("unreachable"))
+              }
+            _ => ()
+          }
+        _ =>
+          return Err(
+            RuntimeError(
+              "attempt to compare " + lua_type_name(lv) + " with " + lua_type_name(rv),
+            ),
+          )
+      }
+    _ => ()
+  }
+  // Bitwise ops coerce numeric strings to exact integers
+  match op {
+    "&" | "|" | "~" | "<<" | ">>" =>
+      match (to_exact_int(lv), to_exact_int(rv)) {
+        (Some(a), Some(b)) =>
+          return match op {
+            "&" => Ok(Int(a & b))
+            "|" => Ok(Int(a | b))
+            "~" => Ok(Int(a ^ b))
+            "<<" => Ok(Int(lua_shl(a, b)))
+            ">>" => Ok(Int(lua_shr(a, b)))
+            _ => Err(RuntimeError("unreachable"))
+          }
+        _ => return Err(RuntimeError("bitwise operation requires integer operands"))
+      }
+    _ => ()
+  }
+  // Arithmetic ops coerce numeric strings to Float per Lua 5.3 §3.4.3; Int+Int stays Int64
+  let nl = match coerce_arith(lv) {
+    Some(v) => v
+    None =>
+      return Err(
+        RuntimeError("attempt to perform '" + op + "' on incompatible types"),
+      )
+  }
+  let nr = match coerce_arith(rv) {
+    Some(v) => v
+    None =>
+      return Err(
+        RuntimeError("attempt to perform '" + op + "' on incompatible types"),
+      )
+  }
+  match (op, nl, nr) {
     ("+", Int(a), Int(b)) => return Ok(Int(a + b))
     ("-", Int(a), Int(b)) => return Ok(Int(a - b))
     ("*", Int(a), Int(b)) => return Ok(Int(a * b))
@@ -628,27 +692,10 @@ fn eval_binary(op : String, lv : LuaValue, rv : LuaValue) -> Result[LuaValue, Lu
       } else {
         return Ok(Int(lua_mod_int(a, b)))
       }
-    ("&", _, _) | ("|", _, _) | ("~", _, _) | ("<<", _, _) | (">>", _, _) =>
-      match (to_exact_int(lv), to_exact_int(rv)) {
-        (Some(a), Some(b)) =>
-          return match op {
-            "&" => Ok(Int(a & b))
-            "|" => Ok(Int(a | b))
-            "~" => Ok(Int(a ^ b))
-            "<<" => Ok(Int(a << b.to_int()))
-            ">>" => Ok(Int((a.reinterpret_as_uint64() >> b.to_int()).reinterpret_as_int64()))
-            _ => Err(RuntimeError("unreachable"))
-          }
-        _ => return Err(RuntimeError("bitwise operation requires integer operands"))
-      }
-    ("<", Str(a), Str(b)) => return Ok(Bool(a < b))
-    ("<=", Str(a), Str(b)) => return Ok(Bool(a <= b))
-    (">", Str(a), Str(b)) => return Ok(Bool(a > b))
-    (">=", Str(a), Str(b)) => return Ok(Bool(a >= b))
     _ => ()
   }
   // Floating-point / mixed Int+Float path
-  match (to_float(lv), to_float(rv)) {
+  match (to_float(nl), to_float(nr)) {
     (Some(a), Some(b)) =>
       match op {
         "+" => Ok(Float(a + b))
@@ -658,10 +705,6 @@ fn eval_binary(op : String, lv : LuaValue, rv : LuaValue) -> Result[LuaValue, Lu
         "//" => Ok(Float((a / b).floor()))
         "%" => Ok(Float(a - (a / b).floor() * b))
         "^" => Ok(Float(@math.pow(a, b)))
-        "<" => Ok(Bool(a < b))
-        "<=" => Ok(Bool(a <= b))
-        ">" => Ok(Bool(a > b))
-        ">=" => Ok(Bool(a >= b))
         _ => Err(RuntimeError("unsupported numeric op: " + op))
       }
     _ => Err(RuntimeError("attempt to perform '" + op + "' on incompatible types"))

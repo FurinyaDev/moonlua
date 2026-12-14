@@ -232,3 +232,21 @@ test "short-circuit logical ops and tonumber" {
     #|return tostring(a) .. ":" .. tostring(b)
   assert_str_result(@moonlua.eval_lua(src), "32:false")
 }
+
+test "regression: lua 5.3 float tostring preserves .0 for integral floats" {
+  let src =
+    #|return tostring(3.0) .. "|" .. tostring(4 / 2) .. "|" .. tostring(math.sqrt(9)) .. "|" .. tostring(3)
+  assert_str_result(@moonlua.eval_lua(src), "3.0|2.0|3.0|3")
+}
+
+test "regression: lua 5.3 shift bounds >=64 and negative shift reversal" {
+  let src =
+    #|return tostring(1 << 64) .. "," .. tostring(1 >> 64) .. "," .. tostring(16 << -2) .. "," .. tostring(4 >> -2)
+  assert_str_result(@moonlua.eval_lua(src), "0,0,4,16")
+}
+
+test "regression: lua 5.3 numeric string coercion in arithmetic yields float" {
+  let src =
+    #|return tostring("10" + 5) .. "|" .. tostring("3.5" * 2) .. "|" .. tostring(-"7")
+  assert_str_result(@moonlua.eval_lua(src), "15.0|7.0|-7.0")
+}
