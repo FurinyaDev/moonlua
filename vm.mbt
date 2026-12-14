@@ -383,6 +383,103 @@ fn Vm::install_stdlib(self : Vm) -> Unit {
       }
     })),
   )
+  let _ = str_tbl.set(
+    Str("sub"),
+    HostFn("string.sub", HostCallback(fn(args) {
+      if args.length() < 2 {
+        return Err(RuntimeError("string.sub expects string and start index"))
+      }
+      match (args[0], to_exact_int(args[1])) {
+        (Str(s), Some(raw_i)) => {
+          let chars = s.to_array()
+          let len = chars.length()
+          let raw_j = if args.length() >= 3 {
+            match to_exact_int(args[2]) {
+              Some(j) => j.to_int()
+              None => return Err(RuntimeError("string.sub end index must be integer"))
+            }
+          } else {
+            len
+          }
+          let mut i = raw_i.to_int()
+          let mut j = raw_j
+          if i < 0 {
+            i = len + 1 + i
+          }
+          if j < 0 {
+            j = len + 1 + j
+          }
+          if i < 1 {
+            i = 1
+          }
+          if j > len {
+            j = len
+          }
+          if i > j || len == 0 {
+            return Ok(Str(""))
+          }
+          let buf = StringBuilder()
+          for k = i - 1; k < j; k = k + 1 {
+            buf.write_char(chars[k])
+          }
+          Ok(Str(buf.to_string()))
+        }
+        _ => Err(RuntimeError("invalid arguments to string.sub"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("byte"),
+    HostFn("string.byte", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("string.byte expects string"))
+      }
+      match args[0] {
+        Str(s) => {
+          let chars = s.to_array()
+          let len = chars.length()
+          let mut idx = if args.length() >= 2 {
+            match to_exact_int(args[1]) {
+              Some(n) => n.to_int()
+              None => return Err(RuntimeError("string.byte index must be integer"))
+            }
+          } else {
+            1
+          }
+          if idx < 0 {
+            idx = len + 1 + idx
+          }
+          if idx < 1 || idx > len {
+            Ok(Nil)
+          } else {
+            Ok(Int(chars[idx - 1].to_int().to_int64()))
+          }
+        }
+        _ => Err(RuntimeError("string.byte expects string"))
+      }
+    })),
+  )
+  let _ = str_tbl.set(
+    Str("char"),
+    HostFn("string.char", HostCallback(fn(args) {
+      let buf = StringBuilder()
+      for a in args {
+        match to_exact_int(a) {
+          Some(code) =>
+            if code < 0L || code > 255L {
+              return Err(RuntimeError("string.char value out of range"))
+            } else {
+              match Int::to_char(code.to_int()) {
+                Some(ch) => buf.write_char(ch)
+                None => return Err(RuntimeError("invalid character code"))
+              }
+            }
+          None => return Err(RuntimeError("string.char expects integer arguments"))
+        }
+      }
+      Ok(Str(buf.to_string()))
+    })),
+  )
   self.globals.bind("string", Table(str_tbl))
 
   // table library
