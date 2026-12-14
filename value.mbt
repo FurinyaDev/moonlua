@@ -152,6 +152,28 @@ pub(all) enum LuaValue {
   HostFn(String, HostCallback)
 }
 
+///| Lexicographical string comparison matching Lua 5.3 (MoonBit String `<` is length-first).
+pub fn lua_str_cmp(a : String, b : String) -> Int {
+  let ca = a.to_array()
+  let cb = b.to_array()
+  let n = if ca.length() < cb.length() { ca.length() } else { cb.length() }
+  for i = 0; i < n; i = i + 1 {
+    if ca[i] < cb[i] {
+      return -1
+    }
+    if ca[i] > cb[i] {
+      return 1
+    }
+  }
+  if ca.length() < cb.length() {
+    -1
+  } else if ca.length() > cb.length() {
+    1
+  } else {
+    0
+  }
+}
+
 ///| Lua 5.3 structural/reference equality (note: Int(1) == Float(1.0) is true in Lua 5.3).
 pub fn lua_eq(a : LuaValue, b : LuaValue) -> Bool {
   match (a, b) {

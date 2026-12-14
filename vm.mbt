@@ -570,6 +570,55 @@ fn Vm::install_stdlib(self : Vm) -> Unit {
       }
     })),
   )
+  let _ = table_tbl.set(
+    Str("sort"),
+    HostFn("table.sort", HostCallback(fn(args) {
+      if args.length() == 0 {
+        return Err(RuntimeError("table.sort expects table"))
+      }
+      match args[0] {
+        Table(t) => {
+          let comp : LuaValue? = if args.length() >= 2 { Some(args[1]) } else { None }
+          let n = t.seq_len().to_int()
+          let items : Array[LuaValue] = []
+          for i = 1; i <= n; i = i + 1 {
+            items.push(t.get(Int(i.to_int64())))
+          }
+          // Deterministic insertion sort respecting VM step budget & Lua comparator semantics
+          for i = 1; i < items.length(); i = i + 1 {
+            let key = items[i]
+            let mut j = i - 1
+            while j >= 0 {
+              let less = match comp {
+                Some(fn_v) =>
+                  match self.call_value(fn_v, [key, items[j]]) {
+                    Ok(v) => is_truthy(v)
+                    Err(e) => return Err(e)
+                  }
+                None =>
+                  match self.eval_binary_vm("<", key, items[j]) {
+                    Ok(v) => is_truthy(v)
+                    Err(e) => return Err(e)
+                  }
+              }
+              if less {
+                items[j + 1] = items[j]
+                j -= 1
+              } else {
+                break
+              }
+            }
+            items[j + 1] = key
+          }
+          for i = 0; i < items.length(); i = i + 1 {
+            let _ = t.set(Int((i + 1).to_int64()), items[i])
+          }
+          Ok(Nil)
+        }
+        _ => Err(RuntimeError("table.sort expects table"))
+      }
+    })),
+  )
   self.globals.bind("table", Table(table_tbl))
 }
 
@@ -1033,10 +1082,10 @@ fn eval_binary(op : String, lv : LuaValue, rv : LuaValue) -> Result[LuaValue, Lu
   }
   // Comparisons preserve string vs number distinction without numeric coercion
   match (op, lv, rv) {
-    ("<", Str(a), Str(b)) => return Ok(Bool(a < b))
-    ("<=", Str(a), Str(b)) => return Ok(Bool(a <= b))
-    (">", Str(a), Str(b)) => return Ok(Bool(a > b))
-    (">=", Str(a), Str(b)) => return Ok(Bool(a >= b))
+    ("<", Str(a), Str(b)) => return Ok(Bool(lua_str_cmp(a, b) < 0))
+    ("<=", Str(a), Str(b)) => return Ok(Bool(lua_str_cmp(a, b) <= 0))
+    (">", Str(a), Str(b)) => return Ok(Bool(lua_str_cmp(a, b) > 0))
+    (">=", Str(a), Str(b)) => return Ok(Bool(lua_str_cmp(a, b) >= 0))
     ("<", Int(a), Int(b)) => return Ok(Bool(a < b))
     ("<=", Int(a), Int(b)) => return Ok(Bool(a <= b))
     (">", Int(a), Int(b)) => return Ok(Bool(a > b))
