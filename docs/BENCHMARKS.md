@@ -8,7 +8,7 @@
 
 | Workload | Result | Steps | MoonLua Native (ms/run) | MoonLua WASM (ms/run) | MoonLua JS (ms/run) | C `lua5.3` (ms/run) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `loop_sum_5k` | `12502500` | 20007 | 0.90 | 3.80 | 2.10 | 0.0188 |
-| `fib_16` | `987` | 38316 | 1.00 | 3.80 | 1.60 | 0.0644 |
-| `table_build_1k` | `1001000` | 12013 | 0.60 | 2.20 | 1.80 | 0.0183 |
-| `sandbox_halt_10k` | `StepBudgetExceeded` | 10000 | 0.50 | 2.20 | 1.25 | N/A (no step sandbox) |
+| `loop_sum_5k` | `12502500` | 20007 | 0.90 | 3.90 | 2.00 | 0.0188 |
+| `fib_16` | `987` | 38316 | 1.00 | 4.20 | 1.60 | 0.0720 |
+| `table_build_1k` | `1001000` | 12013 | 0.60 | 2.60 | 2.40 | 0.0181 |
+| `sandbox_halt_10k` | `StepBudgetExceeded` | 10000 | 0.45 | 2.30 | 1.30 | N/A (no step sandbox) |

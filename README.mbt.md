@@ -6,48 +6,55 @@ An embeddable, sandboxed, deterministic Lua 5.3 runtime and Host-FFI engine writ
 
 > 2026 MoonBit 开源黑客松（十二月赛季）参赛项目。
 
-## 为什么做 MoonLua？
+## 快速运行与复现（Quickstart）
 
-在插件系统、游戏规则引擎、边缘工作流与 AI Agent 工具沙盒场景中，宿主程序常常需要执行外部脚本，但又必须保证：
-1. **绝对确定性与安全隔离**：脚本不能死循环卡死宿主（`max_steps` 指令步数预算），也不能无限递归爆栈（`max_call_depth` 调用深度守卫），且连 `pcall` 也无法绕过沙盒资源红线。
-2. **零外部依赖、多目标可嵌入**：纯 MoonBit 实现，一次编写即可编译到 **WebAssembly**、**Native** 与 **JS**，通过 `Vm::register_fn` / `Vm::set_global` 以最小接口安全桥接宿主能力。
-3. **忠实对齐 Lua 5.3 核心语义**：区分 64 位整数（`Int64`）与浮点（`Double`），完整支持向负无穷取整 `//`、Lua 取模 `%`、位运算 `& | ~ << >>`、词法闭包与可变 upvalue、表与方法语法糖、以及与官方 `lua5.3` 对拍验证。
-
-## 快速运行（Quickstart）
-
-需要安装 MoonBit 工具链（测试版本：`moon 0.1.20261207`）：
+工具链：`moon 0.1.20261207`（差分对拍需系统安装 `lua5.3`）。
 
 ```bash
-# 运行全部黑盒测试（默认 WASM 目标）
+# 1. 三目标黑盒单元测试（WASM / Native / JS）
 moon test
-
-# 运行 Native 原生目标测试
 moon test --target native
+moon test --target js
 
-# 运行内置 CLI 演示（展示闭包、Host FFI 回调、表操作与无限循环沙盒拦截）
+# 2. 运行内置 CLI 演示或执行任意 Lua 5.3 片段
 moon run cmd/main
+moon run cmd/main -- --eval 'print(-7 // 3, -7 % 3)'
+moon run cmd/main -- --max-steps 100 --eval 'while true do end'
+
+# 3. 与官方 /usr/bin/lua5.3 自动差分对拍（41 个语义用例 + 3 个沙盒资源守卫）
+python3 tools/diff_lua53.py --target native
+
+# 4. 复现 Native / WASM / JS 基准测试（结果写入 docs/BENCHMARKS.md）
+python3 tools/run_bench.py
 ```
 
-## 当前已实现能力（v0.1.0）
+## 当前已实现范围（Implemented）
 
 - **词法与语法分析（`lexer.mbt`, `ast.mbt`, `parser.mbt`）**：
-  - 完整 Lua 5.3 运算符优先级（Ref Manual §3.4.8）、十进制/十六进制整数与浮点、长字符串 `[[...]]`、行注释 `--` 与块注释 `--[[...]]`
-  - `local`、多变量并行赋值、具名/匿名函数与 `:` 方法定义、`if/elseif/else`、`while`、`repeat..until`、数值 `for`、`break`、`return`、表构造器与 `#` 长度运算
+  - Lua 5.3 运算符优先级（Ref Manual §3.4.8）、十进制/十六进制整数与浮点、长字符串 `[[...]]`、行注释 `--` 与块注释 `--[[...]]`
+  - `local`、多变量并行赋值、具名/匿名函数与 `:` 方法语法糖、`if/elseif/else`、`while`、`repeat..until`、数值 `for`、`break`、`return`、表构造器与 `#` 长度运算
 - **确定性沙盒虚拟机（`value.mbt`, `vm.mbt`）**：
-  - `max_steps` 确定性步数预算（`StepBudgetExceeded`）与 `max_call_depth` 递归深度保护（`CallDepthExceeded`），均穿透 `pcall` 防止沙盒逃逸
-  - 词法闭包与可变 upvalue 捕获、多实例隔离的 `Vm` 状态机
-  - Host FFI：`Vm::register_fn`、`Vm::set_global`、`Vm::get_global`
+  - `max_steps` 确定性步数预算（`StepBudgetExceeded`）与 `max_call_depth` 递归深度守卫（`CallDepthExceeded`），均穿透 `pcall` 防止沙盒逃逸
+  - Lua 5.3 核心数值语义：64 位整数与浮点区分、`tostring` 浮点 `.0` 保留、向负无穷 `//` 与 `%`、§3.4.2 移位越界与负移位反转、§3.4.3 算术字符串转浮点、字典序字符串比较
+  - 词法闭包与可变 upvalue 捕获、Host FFI（`Vm::register_fn` / `Vm::set_global` / `Vm::get_global`）
+- **完整元表与元方法系统（已关闭 Issue #1）**：
+  - `setmetatable` / `getmetatable` / `__metatable` 锁定、`rawget` / `rawset` / `rawequal` / `rawlen`
+  - `__index` / `__newindex`（表链循环保护 + 函数回调）、`__call`、`__tostring`、`__len`
+  - 算术/比较/连接元方法：`__add`, `__sub`, `__mul`, `__div`, `__idiv`, `__mod`, `__pow`, `__unm`, `__concat`, `__eq`, `__lt`, `__le`
 - **内置安全标准库**：
-  - 基础库：`print`（输出捕获至 `ExecResult.output`）、`tostring`、`tonumber`、`type`、`assert`、`error`、`pcall`
+  - 基础库：`print`（输出捕获）、`tostring`、`tonumber`、`type`、`assert`、`error`、`pcall`
   - `math`：`pi`, `maxinteger`, `mininteger`, `abs`, `floor`, `ceil`, `sqrt`, `max`, `min`
-  - `string`：`len`, `upper`, `lower`, `rep`, `reverse`
-  - `table`：`insert`, `remove`, `concat`
+  - `string`：`len`, `upper`, `lower`, `rep`, `reverse`, `sub`, `byte`, `char`
+  - `table`：`insert`, `remove`, `concat`, `sort`（支持默认比较与自定义 Lua 比较闭包）
+- **质量验证与基准**：
+  - 21 项 MoonBit 黑盒测试在 WASM / Native / JS 全绿；44/44 项官方 `lua5.3` 差分对拍与沙盒用例全绿；完整基准数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-## 十二月赛季演进路线（Roadmap）
+## 后续路线图（Roadmap — 尚未实现）
 
-1. **Issue #1 · 元表与面向对象（Metatables）**：实现 `setmetatable`/`getmetatable` 与 `__index`/`__newindex`/`__add`/`__tostring`/`__call` 等核心元方法。
-2. **Issue #2 · 完整迭代与标准库扩展**：支持泛型 `for`、`pairs`/`ipairs`、多返回值（varargs `...`）及 `string.sub`/`string.find`/`table.sort`。
-3. **Issue #3 · 官方 Lua 5.3 差分对拍套件与 WASM 基准**：自动化脚本批量对比 `moonlua` 与系统 `/usr/bin/lua5.3` 的输出一致性，并补充文档与基准数据。
+以下能力按计划在后续迭代中实现，当前不宣称已支持：
+- **Issue #2 剩余项**：泛型 `for`（`pairs` / `ipairs` / `next`）、真正多返回值与可变参 `...`、`select`、`string.find` 模式匹配
+- **进阶语言特性**：协程（`coroutine`）、`goto` 标签、字节码编译器（当前为树遍历解释器）
+- **刻意排除项（沙盒安全边界）**：`io` / `os` / `debug` / `package` 文件与系统访问模块默认不向脚本暴露，所有外部能力须通过 Host FFI 显式授权注入。
 
 ## 许可证
 
