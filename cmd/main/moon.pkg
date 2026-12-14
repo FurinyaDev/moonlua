@@ -1,6 +1,7 @@
 import {
   "furinya/moonlua",
   "moonbitlang/core/debug",
+  "moonbitlang/core/env",
 }
 
 pkgtype(kind: "executable")
