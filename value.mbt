@@ -15,10 +15,11 @@ pub(all) enum LuaError {
   CallDepthExceeded(Int)
 }
 
-///| Lua 5.3 table supporting integer, string, and boolean keys.
+///| Lua 5.3 table supporting integer, string, boolean keys, and optional metatable.
 pub struct LuaTable {
   id : Int
   entries : Map[String, LuaValue]
+  mut metatable : LuaTable?
 }
 
 ///| Key encoding for LuaTable map storage.
@@ -50,7 +51,7 @@ fn table_key(k : LuaValue) -> Result[String, LuaError] {
 pub fn LuaTable::new() -> LuaTable {
   let id = next_table_id.val
   next_table_id.val = id + 1
-  { id, entries: {} }
+  { id, entries: {}, metatable: None }
 }
 
 ///| Read a key from a LuaTable (returns Nil if absent).
