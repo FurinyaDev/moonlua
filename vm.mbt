@@ -97,6 +97,90 @@ fn Vm::install_stdlib(self : Vm) -> Unit {
     let msg = if args.length() > 0 { lua_tostring(args[0]) } else { "error" }
     Err(RuntimeError(msg))
   })
+  self.register_fn("getmetatable", fn(args) {
+    if args.length() == 0 {
+      return Err(RuntimeError("bad argument #1 to 'getmetatable' (value expected)"))
+    }
+    match args[0] {
+      Table(t) =>
+        match t.metatable {
+          None => Ok(Nil)
+          Some(mt) =>
+            match mt.get(Str("__metatable")) {
+              Nil => Ok(Table(mt))
+              protected => Ok(protected)
+            }
+        }
+      _ => Ok(Nil)
+    }
+  })
+  self.register_fn("setmetatable", fn(args) {
+    if args.length() < 2 {
+      return Err(RuntimeError("bad argument #2 to 'setmetatable' (nil or table expected)"))
+    }
+    match args[0] {
+      Table(t) => {
+        match t.metatable {
+          Some(existing) =>
+            match existing.get(Str("__metatable")) {
+              Nil => ()
+              _ => return Err(RuntimeError("cannot change a protected metatable"))
+            }
+          None => ()
+        }
+        match args[1] {
+          Nil => {
+            t.metatable = None
+            Ok(Table(t))
+          }
+          Table(mt) => {
+            t.metatable = Some(mt)
+            Ok(Table(t))
+          }
+          _ => Err(RuntimeError("bad argument #2 to 'setmetatable' (nil or table expected)"))
+        }
+      }
+      _ => Err(RuntimeError("bad argument #1 to 'setmetatable' (table expected)"))
+    }
+  })
+  self.register_fn("rawget", fn(args) {
+    if args.length() < 2 {
+      return Err(RuntimeError("rawget expects table and key"))
+    }
+    match args[0] {
+      Table(t) => Ok(t.get(args[1]))
+      _ => Err(RuntimeError("bad argument #1 to 'rawget' (table expected)"))
+    }
+  })
+  self.register_fn("rawset", fn(args) {
+    if args.length() < 3 {
+      return Err(RuntimeError("rawset expects table, key, and value"))
+    }
+    match args[0] {
+      Table(t) =>
+        match t.set(args[1], args[2]) {
+          Ok(_) => Ok(Table(t))
+          Err(e) => Err(e)
+        }
+      _ => Err(RuntimeError("bad argument #1 to 'rawset' (table expected)"))
+    }
+  })
+  self.register_fn("rawequal", fn(args) {
+    if args.length() < 2 {
+      return Err(RuntimeError("rawequal expects 2 arguments"))
+    }
+    Ok(Bool(lua_eq(args[0], args[1])))
+  })
+  self.register_fn("rawlen", fn(args) {
+    if args.length() == 0 {
+      return Err(RuntimeError("rawlen expects 1 argument"))
+    }
+    match args[0] {
+      Str(s) => Ok(Int(s.length().to_int64()))
+      Table(t) => Ok(Int(t.seq_len()))
+      _ => Err(RuntimeError("bad argument #1 to 'rawlen' (table or string expected)"))
+    }
+  })
   self.register_fn("pcall", fn(args) {
     if args.length() == 0 {
       return Err(RuntimeError("bad argument #1 to 'pcall' (value expected)"))
@@ -395,6 +479,80 @@ fn Vm::tick(self : Vm) -> Result[Unit, LuaError] {
   }
 }
 
+fn get_metamethod(v : LuaValue, name : String) -> LuaValue? {
+  match v {
+    Table(t) =>
+      match t.metatable {
+        Some(mt) =>
+          match mt.get(Str(name)) {
+            Nil => None
+            mm => Some(mm)
+          }
+        None => None
+      }
+    _ => None
+  }
+}
+
+fn Vm::table_index(self : Vm, obj : LuaValue, key : LuaValue) -> Result[LuaValue, LuaError] {
+  let mut cur = obj
+  for _hop = 0; _hop < 100; _hop = _hop + 1 {
+    match cur {
+      Table(t) => {
+        let raw = t.get(key)
+        match raw {
+          Nil =>
+            match get_metamethod(cur, "__index") {
+              None => return Ok(Nil)
+              Some(Table(_) as next_tbl) => cur = next_tbl
+              Some(mm) => return self.call_value(mm, [cur, key])
+            }
+          found => return Ok(found)
+        }
+      }
+      other =>
+        return Err(
+          RuntimeError("attempt to index a " + lua_type_name(other) + " value"),
+        )
+    }
+  }
+  Err(RuntimeError("loop in gettable"))
+}
+
+fn Vm::table_newindex(
+  self : Vm,
+  obj : LuaValue,
+  key : LuaValue,
+  val : LuaValue,
+) -> Result[Unit, LuaError] {
+  let mut cur = obj
+  for _hop = 0; _hop < 100; _hop = _hop + 1 {
+    match cur {
+      Table(t) => {
+        let existing = t.get(key)
+        match existing {
+          Nil =>
+            match get_metamethod(cur, "__newindex") {
+              None => return t.set(key, val)
+              Some(Table(_) as next_tbl) => cur = next_tbl
+              Some(mm) =>
+                match self.call_value(mm, [cur, key, val]) {
+                  Ok(_) => return Ok(())
+                  Err(e) => return Err(e)
+                }
+            }
+          _ => return t.set(key, val)
+        }
+      }
+      other =>
+        return Err(
+          RuntimeError("attempt to index a " + lua_type_name(other) + " value"),
+        )
+    }
+  }
+  Err(RuntimeError("loop in settable"))
+}
+
 fn Vm::call_value(
   self : Vm,
   callee : LuaValue,
@@ -495,11 +653,7 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
         Ok(v) => v
         Err(e) => return Err(e)
       }
-      match obj {
-        Table(t) => Ok(t.get(key))
-        other =>
-          Err(RuntimeError("attempt to index a " + lua_type_name(other) + " value"))
-      }
+      self.table_index(obj, key)
     }
     Unary(op, inner) => {
       let v = match self.eval_expr(inner, env) {
@@ -585,12 +739,9 @@ fn Vm::eval_expr(self : Vm, expr : Expr, env : EnvFrame) -> Result[LuaValue, Lua
         Ok(v) => v
         Err(e) => return Err(e)
       }
-      let callee = match obj {
-        Table(t) => t.get(Str(method_name))
-        other =>
-          return Err(
-            RuntimeError("attempt to index a " + lua_type_name(other) + " value"),
-          )
+      let callee = match self.table_index(obj, Str(method_name)) {
+        Ok(c) => c
+        Err(e) => return Err(e)
       }
       let args : Array[LuaValue] = [obj]
       for ae in arg_es {
@@ -766,18 +917,9 @@ fn Vm::exec_block(
                 Ok(k) => k
                 Err(err) => return Err(err)
               }
-              match obj {
-                Table(t) =>
-                  match t.set(key, v) {
-                    Err(err) => return Err(err)
-                    Ok(_) => ()
-                  }
-                other =>
-                  return Err(
-                    RuntimeError(
-                      "attempt to index a " + lua_type_name(other) + " value",
-                    ),
-                  )
+              match self.table_newindex(obj, key, v) {
+                Err(err) => return Err(err)
+                Ok(_) => ()
               }
             }
           }
